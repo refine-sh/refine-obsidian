@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 
 import { AsyncQueue } from "../../src/shared/async-queue";
+import { EDITOR_FOCUS_CAPABILITY } from "../../src/integration/offered-capabilities";
 import {
   parseEndpointDescriptor,
   type EndpointDescriptor,
@@ -37,6 +38,7 @@ interface ProtocolPin {
 }
 
 interface ProtocolManifest {
+  readonly editorFocusCaseIds: readonly string[];
   readonly jsonPositiveCaseIds: readonly string[];
   readonly jsonNegativeCaseIds: readonly string[];
   readonly frameCaseIds: readonly string[];
@@ -97,6 +99,34 @@ const NON_APPLICABLE_NEGATIVE_CASES = [
 ] as const;
 
 describe("vendored Integration Protocol 1.0 vectors", () => {
+  it("enforces the negotiated editor focus vectors in both directions", async () => {
+    const root = await artifactRoot();
+    const manifest = await loadManifest(root);
+    const { cases } = JSON.parse(await readFile(new URL("vectors/editor-focus/messages.json", root), "utf8")) as {
+      cases: { id: string; activated: boolean; valid: boolean; message: ClientCommandEnvelope | ServerEventEnvelope }[];
+    };
+    expect(cases.map(entry => entry.id)).toEqual(manifest.editorFocusCaseIds);
+    for (const { id, activated, valid, message } of cases) {
+      const { session, frames, sent } = await connectedFixture("x", 1, activated ? [EDITOR_FOCUS_CAPABILITY] : []);
+      try {
+        if (message.type === "command") {
+          const result = session.send(message.command, message.id);
+          if (valid) {
+            await result;
+            expect(sent.at(-1), id).toEqual(message);
+          } else await expect(result, id).rejects.toThrow(TransportProtocolError);
+        } else {
+          frames.push(message);
+          const result = session.events(new AbortController().signal)[Symbol.asyncIterator]().next();
+          if (valid) await expect(result, id).resolves.toEqual({ done: false, value: message });
+          else await expect(result, id).rejects.toThrow(TransportProtocolError);
+        }
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
   it("matches every shared case to the independent manifest inventories", async () => {
     const root = await artifactRoot();
     const manifest = await loadManifest(root);
@@ -392,6 +422,7 @@ async function connectWithHandshakeResponse(value: Record<string, unknown>): Pro
 async function connectedFixture(
   epoch = "epoch-fixture",
   nextCommandSequence = 1,
+  capabilities: readonly string[] = [],
 ): Promise<{
   readonly frames: AsyncQueue<unknown>;
   readonly sent: unknown[];
@@ -409,9 +440,10 @@ async function connectedFixture(
       maxSources: 2,
       maxSourceBytes: 1_048_576,
     },
-    capabilities: [],
+    capabilities,
   }));
   const session = await new RefineTransport({
+    capabilities,
     client: { id: "test-client", version: "1", host: "test-host" },
     endpointLocator: fixedEndpoint(epoch),
     connector,

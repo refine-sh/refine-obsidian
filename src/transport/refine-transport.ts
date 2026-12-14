@@ -457,6 +457,12 @@ class Session implements RefineTransportSession {
   }
 }
 
+function forbidFocusFields(payload: Record<string, unknown>, ...fields: string[]): void {
+  if (fields.some(field => payload[field] !== undefined)) {
+    throw new TransportProtocolError("Unexpected field for editor focus phase");
+  }
+}
+
 function validateOutboundCommand(command: ClientCommand, commandId: string, focus: boolean): void {
   requireProtocolIdentifier(commandId, "command.id");
   const object = requireRecord(command, "Client command");
@@ -468,14 +474,24 @@ function validateOutboundCommand(command: ClientCommand, commandId: string, focu
     case "editorFocus":
       if (!focus) throw new TransportProtocolError("Editor focus not activated");
       requireProtocolIdentifier(object.visitId, "editorFocus.visitId");
-      if (object.phase === "release") return;
+      if (object.phase === "release") {
+        forbidFocusFields(object, "revision", "challengeId", "reservedCommandId");
+        return;
+      }
+      if (object.phase === "claim") {
+        forbidFocusFields(object, "challengeId", "reservedCommandId");
+        requireProtocolIdentifier(object.revision, "editorFocus.revision");
+        return;
+      }
       if (object.phase === "withdraw" || object.reservedCommandId !== undefined) {
         requireProtocolIdentifier(object.reservedCommandId, "editorFocus.reservedCommandId");
         if (object.reservedCommandId === commandId) throw new TransportProtocolError("Reused reservation ID");
-        if (object.phase === "withdraw") return;
+        if (object.phase === "withdraw") {
+          forbidFocusFields(object, "revision", "challengeId");
+          return;
+        }
       }
       requireProtocolIdentifier(object.revision, "editorFocus.revision");
-      if (object.phase === "claim") return;
       if (object.phase !== "confirm") throw new TransportProtocolError("Unknown editorFocus phase");
       requireProtocolIdentifier(object.challengeId, "editorFocus.challengeId");
       return;
@@ -933,6 +949,7 @@ function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = 
       requireProtocolIdentifier(visitId, "checkFocus.visitId");
       if (grantId !== undefined) requireProtocolIdentifier(grantId, "checkFocus.grantId");
       if (phase === "challenge" || phase === "granted") {
+        forbidFocusFields(event, "requestId", "checkId", phase === "challenge" ? "grantId" : "challengeId");
         requireProtocolIdentifier(revision, "checkFocus.revision");
         if (phase === "challenge") {
           requireProtocolIdentifier(challengeId, "checkFocus.challengeId");
@@ -941,8 +958,12 @@ function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = 
         requireProtocolIdentifier(grantId, "checkFocus.grantId");
         return { type: "checkFocus", phase, visitId, revision, grantId };
       }
+      forbidFocusFields(event, "revision", "challengeId");
       const grant = grantId === undefined ? {} : { grantId };
-      if (phase === "revoked") return { type: "checkFocus", phase, visitId, ...grant };
+      if (phase === "revoked") {
+        forbidFocusFields(event, "requestId", "checkId");
+        return { type: "checkFocus", phase, visitId, ...grant };
+      }
       if (phase !== "interrupted" || (requestId === undefined && checkId === undefined)) {
         throw new TransportProtocolError("Malformed checkFocus event");
       }
@@ -962,6 +983,7 @@ function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = 
       return { type: "resyncRequired", reason: event.reason };
     case "presentationContentReplaced":
       requireProtocolIdentifier(event.checkId, "presentationContentReplaced.checkId");
+      if (!focus && event.grantId !== undefined) throw new TransportProtocolError("Editor focus not activated");
       if (focus && event.grantId !== undefined) requireProtocolIdentifier(event.grantId, "presentationContentReplaced.grantId");
       return {
         type: "presentationContentReplaced",
