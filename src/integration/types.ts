@@ -33,6 +33,7 @@ export type HostObservation =
     }
   | {
       readonly type: "checkRequested";
+      readonly editorVisit?: string;
       readonly revision: DocumentRevision;
       readonly intent?: CheckIntent;
     };
@@ -170,6 +171,7 @@ export interface PresentationSnapshot {
   readonly appearance: PresentationAppearance;
   readonly interaction: PresentationInteraction;
   readonly state:
+    | { readonly type: "paused" }
     | { readonly type: "pending" }
     | { readonly type: "checking"; readonly progress?: CheckingProgress }
     | { readonly type: "complete"; readonly coverage: "full" | "partial" }
@@ -267,6 +269,9 @@ export type HostApplyOutcome =
     };
 
 export interface WritingHost {
+  editorVisit?(): string | undefined;
+  observeFocus?(listener: (focused: boolean) => void, signal: AbortSignal): void;
+  matchesSelection?(selection: NonNullable<CheckIntent["selection"]>): boolean;
   observe(signal: AbortSignal): AsyncIterable<HostObservation>;
   validateRevision(revision: DocumentRevision): Promise<HostRevisionValidation>;
   apply(request: HostApplyRequest): Promise<HostApplyOutcome>;

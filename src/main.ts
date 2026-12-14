@@ -80,6 +80,10 @@ export default class RefinePlugin extends Plugin {
     });
     this.sessions = new ObsidianSessionManager({
       integration,
+      isActiveEditor: (view, file) => {
+        const editor = this.activeEditor();
+        return editor?.view === view && editor.file === file;
+      },
       resolveSourceSyntax: () => documentSourceSyntax(this.app.vault),
       renderExplanation: (markdown, element) => {
         const component = new Component();
@@ -171,13 +175,17 @@ export default class RefinePlugin extends Plugin {
     return view ? { view, file: markdown.file } : undefined;
   }
 
-  private requestCheckForActiveEditor(): void {
-    const editor = this.activeEditor();
+  private requestCheckForActiveEditor(editor = this.activeEditor()): void {
     if (!editor) {
       new Notice("Open a Markdown note in edit mode to use Refine.");
       return;
     }
-    this.sessions?.requestCheck(editor.view, editor.file);
+    if (this.activeEditor()?.view !== editor.view || this.activeEditor()?.file !== editor.file) return;
+    editor.view.focus();
+    const active = this.activeEditor();
+    if (active?.view === editor.view && active.file === editor.file && editor.view.hasFocus) {
+      this.sessions?.requestCheck(editor.view, editor.file);
+    }
   }
 
   private openStatusMenu(event: RefineStatusBarActivationEvent): void {
@@ -217,7 +225,7 @@ export default class RefinePlugin extends Plugin {
             .setTitle(statusMenuCheckLabel(this.statusState))
             .setIcon("spell-check-2")
             .setDisabled(this.activeEditor() === undefined)
-            .onClick(() => this.requestCheckForActiveEditor()),
+            .onClick(() => { if (editor) this.requestCheckForActiveEditor(editor); }),
         );
       }
       if (statusMenuShowsAutomaticCheckNotice(this.statusState)) {

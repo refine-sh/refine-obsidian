@@ -1,5 +1,6 @@
 import { SUGGESTION_GESTURE_CAPABILITY, isSuggestionBinding } from "../integration/suggestion-binding";
 import { SUGGESTION_SHORTCUT_CAPABILITY, isSuggestionShortcut } from "../integration/suggestion-shortcut";
+import { EDITOR_FOCUS_CAPABILITY } from "../integration/offered-capabilities";
 import { randomUUID } from "node:crypto";
 import { WAVY_UNDERLINE_HIGHLIGHT_CAPABILITY } from "../integration/wavy-underline-highlight";
 import { CHECK_DIAGNOSTICS_CAPABILITY, CHECK_DIAGNOSTIC_REASONS, MAX_CHECK_DIAGNOSTIC_ISSUES, compareCheckDiagnosticIssuesWithinSource, type CheckDiagnosticIssue, type CheckDiagnostics } from "../integration/check-diagnostics";
@@ -386,7 +387,7 @@ class Session implements RefineTransportSession {
         throw new Error("Refine transport session is closed");
       }
       const id = commandId ?? randomUUID();
-      validateOutboundCommand(command, id);
+      validateOutboundCommand(command, id, this.activatedCapabilities.includes(EDITOR_FOCUS_CAPABILITY));
       if (this.commandIds.has(id)) {
         throw new TransportProtocolError(
           "Client command ID must be unique within a session",
@@ -426,7 +427,8 @@ class Session implements RefineTransportSession {
       const envelope = decodeEventEnvelope(next.value,
         this.activatedCapabilities.includes(SUGGESTION_GESTURE_CAPABILITY) ? 2 : this.activatedCapabilities.includes(SUGGESTION_SHORTCUT_CAPABILITY),
         this.activatedCapabilities.includes(CHECK_DIAGNOSTICS_CAPABILITY),
-        this.activatedCapabilities.includes(WAVY_UNDERLINE_HIGHLIGHT_CAPABILITY));
+        this.activatedCapabilities.includes(WAVY_UNDERLINE_HIGHLIGHT_CAPABILITY),
+        this.activatedCapabilities.includes(EDITOR_FOCUS_CAPABILITY));
       if (envelope.epoch !== this.serverEpoch) {
         throw new TransportProtocolError("Received an event from a different server epoch");
       }
@@ -455,10 +457,28 @@ class Session implements RefineTransportSession {
   }
 }
 
-function validateOutboundCommand(command: ClientCommand, commandId: string): void {
+function validateOutboundCommand(command: ClientCommand, commandId: string, focus: boolean): void {
   requireProtocolIdentifier(commandId, "command.id");
   const object = requireRecord(command, "Client command");
+  if (object.type === "requestCheck" || object.type === "performAction") {
+    if (focus) requireProtocolIdentifier(object.grantId, "grantId");
+    else if (object.grantId !== undefined) throw new TransportProtocolError("Editor focus not activated");
+  }
   switch (object.type) {
+    case "editorFocus":
+      if (!focus) throw new TransportProtocolError("Editor focus not activated");
+      requireProtocolIdentifier(object.visitId, "editorFocus.visitId");
+      if (object.phase === "release") return;
+      if (object.phase === "withdraw" || object.reservedCommandId !== undefined) {
+        requireProtocolIdentifier(object.reservedCommandId, "editorFocus.reservedCommandId");
+        if (object.reservedCommandId === commandId) throw new TransportProtocolError("Reused reservation ID");
+        if (object.phase === "withdraw") return;
+      }
+      requireProtocolIdentifier(object.revision, "editorFocus.revision");
+      if (object.phase === "claim") return;
+      if (object.phase !== "confirm") throw new TransportProtocolError("Unknown editorFocus phase");
+      requireProtocolIdentifier(object.challengeId, "editorFocus.challengeId");
+      return;
     case "openDocument":
     case "replaceDocument":
       validateOutboundSnapshot(object.snapshot, "snapshot");
@@ -877,7 +897,7 @@ function decodeWelcome(
   };
 }
 
-function decodeEventEnvelope(value: unknown, shortcutsEnabled: boolean | number = false, checkDiagnosticsEnabled = false, wavyUnderlineEnabled = false): ServerEventEnvelope {
+function decodeEventEnvelope(value: unknown, shortcutsEnabled: boolean | number = false, checkDiagnosticsEnabled = false, wavyUnderlineEnabled = false, focus = false): ServerEventEnvelope {
   const object = requireRecord(value, "event envelope");
   const epoch = object.epoch;
   requireProtocolIdentifier(epoch, "event.epoch");
@@ -892,7 +912,7 @@ function decodeEventEnvelope(value: unknown, shortcutsEnabled: boolean | number 
   ) {
     throw new TransportProtocolError("Malformed server event envelope");
   }
-  const event = decodeServerEvent(object.event, shortcutsEnabled, checkDiagnosticsEnabled, wavyUnderlineEnabled);
+  const event = decodeServerEvent(object.event, shortcutsEnabled, checkDiagnosticsEnabled, wavyUnderlineEnabled, focus);
   return object.causeCommandId === undefined
     ? { type: "event", sequence: object.sequence, epoch, event }
     : {
@@ -904,9 +924,34 @@ function decodeEventEnvelope(value: unknown, shortcutsEnabled: boolean | number 
       };
 }
 
-function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = false, checkDiagnosticsEnabled = false, wavyUnderlineEnabled = false): ServerEventEnvelope["event"] {
+function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = false, checkDiagnosticsEnabled = false, wavyUnderlineEnabled = false, focus = false): ServerEventEnvelope["event"] {
   const event = requireRecord(value, "server event");
   switch (event.type) {
+    case "checkFocus": {
+      if (!focus) throw new TransportProtocolError("Editor focus not activated");
+      const { phase, visitId, revision, challengeId, grantId, checkId, requestId } = event;
+      requireProtocolIdentifier(visitId, "checkFocus.visitId");
+      if (grantId !== undefined) requireProtocolIdentifier(grantId, "checkFocus.grantId");
+      if (phase === "challenge" || phase === "granted") {
+        requireProtocolIdentifier(revision, "checkFocus.revision");
+        if (phase === "challenge") {
+          requireProtocolIdentifier(challengeId, "checkFocus.challengeId");
+          return { type: "checkFocus", phase, visitId, revision, challengeId };
+        }
+        requireProtocolIdentifier(grantId, "checkFocus.grantId");
+        return { type: "checkFocus", phase, visitId, revision, grantId };
+      }
+      const grant = grantId === undefined ? {} : { grantId };
+      if (phase === "revoked") return { type: "checkFocus", phase, visitId, ...grant };
+      if (phase !== "interrupted" || (requestId === undefined && checkId === undefined)) {
+        throw new TransportProtocolError("Malformed checkFocus event");
+      }
+      if (requestId !== undefined) requireProtocolIdentifier(requestId, "checkFocus.requestId");
+      if (checkId !== undefined) requireProtocolIdentifier(checkId, "checkFocus.checkId");
+      return { type: "checkFocus", phase, visitId, ...grant,
+        ...(requestId === undefined ? {} : { requestId }),
+        ...(checkId === undefined ? {} : { checkId }) };
+    }
     case "documentAccepted":
       requireProtocolIdentifier(event.revision, "documentAccepted.revision");
       return { type: "documentAccepted", revision: event.revision };
@@ -917,8 +962,10 @@ function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = 
       return { type: "resyncRequired", reason: event.reason };
     case "presentationContentReplaced":
       requireProtocolIdentifier(event.checkId, "presentationContentReplaced.checkId");
+      if (focus && event.grantId !== undefined) requireProtocolIdentifier(event.grantId, "presentationContentReplaced.grantId");
       return {
         type: "presentationContentReplaced",
+        ...(focus && typeof event.grantId === "string" ? { grantId: event.grantId } : {}),
         checkId: event.checkId,
         content: decodePresentationContent(event.content, shortcutsEnabled, checkDiagnosticsEnabled, wavyUnderlineEnabled),
       };

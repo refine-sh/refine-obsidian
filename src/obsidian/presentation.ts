@@ -481,6 +481,11 @@ class PresentationInteractionController implements PluginValue {
     return this.element !== undefined;
   }
 
+  ownsFocus(target: Element): boolean {
+    return this.element?.contains(target) === true ||
+      (this.view.contentDOM.contains(target) && suggestionTarget(target) !== undefined);
+  }
+
   update(update: ViewUpdate): void {
     const activeElement = this.view.dom.ownerDocument.activeElement;
     const presentation = this.view.state.field(presentationField, false);
@@ -1689,6 +1694,10 @@ class PresentationInteractionController implements PluginValue {
     }
     this.close();
   };
+}
+
+export function suggestionOwnsFocus(view: EditorView, target: Element): boolean {
+  return view.plugin(presentationInteraction)?.ownsFocus(target) === true;
 }
 
 const presentationInteraction = ViewPlugin.fromClass(

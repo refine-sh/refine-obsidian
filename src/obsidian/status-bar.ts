@@ -6,6 +6,7 @@ import type { ObsidianSessionState } from "./session-manager";
 
 export type RefineStatusBarState = (
   | { readonly type: "noEditor" }
+  | { readonly type: "paused" }
   | { readonly type: "idle" }
   | { readonly type: "connecting" }
   | { readonly type: "refreshing" }
@@ -52,6 +53,7 @@ export function statusMenuShowsManualCheck(
   return statusMenuShowsCheckControls(state) &&
     (
       state.type === "refreshing" ||
+      state.type === "paused" ||
       state.type === "partial" ||
       state.type === "checkFailed" ||
       state.automaticChecksEnabled === false
@@ -110,6 +112,8 @@ export function createRefineStatusBarController(
           NO_EDITOR_LABEL,
           REFINE_MENU_BAR_ICON_ID,
         );
+      } else if (state.type === "paused") {
+        renderState(element, renderIcon, "paused", "Refine: Checking paused. Focus the note to resume. Open Refine menu", REFINE_MENU_BAR_ICON_ID);
       } else if (state.type === "idle") {
         renderState(element, renderIcon, "idle", IDLE_LABEL, REFINE_MENU_BAR_ICON_ID);
       } else if (state.type === "connecting") {
@@ -247,6 +251,8 @@ export function statusBarStateForSession(
   const { snapshot } = session;
   const automaticChecksEnabled = snapshot.interaction.automaticChecksEnabled;
   switch (snapshot.state.type) {
+    case "paused":
+      return { type: "paused", automaticChecksEnabled };
     case "pending":
       return automaticChecksEnabled
         ? { type: "refreshing", automaticChecksEnabled }

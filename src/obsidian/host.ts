@@ -23,10 +23,12 @@ import {
   clearPresentation,
   installPresentation,
   refinePresentationExtension,
+  suggestionOwnsFocus,
   type ExplanationRenderer,
 } from "./presentation";
 
 export interface ObsidianWritingHostOptions {
+  readonly isActiveEditor?: () => boolean;
   readonly sessionId?: string;
   readonly onPresentation?: (snapshot: PresentationSnapshot) => void;
   readonly renderExplanation?: ExplanationRenderer;
@@ -87,12 +89,15 @@ export class ObsidianWritingHost {
   private attentionSuspendedForFocusLoss = false;
   private readonly pendingRequests: HostObservation[] = [];
   private closed = false;
+  private readonly isActiveEditor: () => boolean;
+  private visit: string | undefined;
 
   constructor(
     private readonly view: EditorView,
     options: ObsidianWritingHostOptions = {},
   ) {
     this.sessionId = options.sessionId ?? crypto.randomUUID();
+    this.isActiveEditor = options.isActiveEditor ?? (() => true);
     this.onPresentation = options.onPresentation ?? (() => undefined);
     this.renderExplanation = options.renderExplanation;
     this.resolveSourceSyntax =
@@ -126,6 +131,55 @@ export class ObsidianWritingHost {
       });
     }
     this.bridge.owner = this;
+  }
+
+  editorVisit(): string | undefined {
+    const doc = this.view.dom.ownerDocument;
+    const target = doc.activeElement;
+    if (!this.isAttached() || !this.isActiveEditor() || !this.view.dom.isConnected ||
+        !doc.hasFocus() || doc.hidden || !target) return undefined;
+    if (target === this.view.contentDOM && this.view.hasFocus) {
+      this.visit ??= crypto.randomUUID();
+      return this.visit;
+    }
+    return this.visit && suggestionOwnsFocus(this.view, target) ? this.visit : undefined;
+  }
+
+  observeFocus(listener: (focused: boolean) => void, signal: AbortSignal): void {
+    const doc = this.view.dom.ownerDocument;
+    const win = doc.defaultView;
+    const lose = (): void => {
+      if (!this.visit) return;
+      this.visit = undefined;
+      listener(false);
+    };
+    const update = (): void => {
+      const previous = this.visit;
+      if (!this.editorVisit()) lose();
+      else if (previous !== this.visit) {
+        this.documentChanged();
+        this.emitAttention(true);
+        listener(true);
+      }
+    };
+    const leave = (event: FocusEvent): void => {
+      const next = event.relatedTarget;
+      if (next === null) queueMicrotask(update);
+      else if (next !== this.view.contentDOM &&
+               !(win && next instanceof win.Element && suggestionOwnsFocus(this.view, next))) lose();
+    };
+    this.editorVisit();
+    doc.addEventListener("focusin", update, { signal, capture: true });
+    doc.addEventListener("focusout", leave, { signal, capture: true });
+    doc.addEventListener("visibilitychange", update, { signal });
+    win?.addEventListener("blur", lose, { signal });
+    win?.addEventListener("focus", update, { signal });
+  }
+
+  matchesSelection(selection: NonNullable<CheckIntent["selection"]>): boolean {
+    const { ranges, main } = this.view.state.selection;
+    return selection.sourceId === DOCUMENT_SOURCE_ID && ranges.length === 1 &&
+      main.from === selection.range.location && main.to - main.from === selection.range.length;
   }
 
   async *observe(signal: AbortSignal): AsyncIterable<HostObservation> {
@@ -263,11 +317,12 @@ export class ObsidianWritingHost {
       // before requesting the check.
       observations.push(this.snapshotObservation());
     }
-    observations.push(
-      intent === undefined
-        ? { type: "checkRequested", revision }
-        : { type: "checkRequested", revision, intent },
-    );
+    const editorVisit = this.editorVisit();
+    observations.push({
+      type: "checkRequested", revision,
+      ...(editorVisit === undefined ? {} : { editorVisit }),
+      ...(intent === undefined ? {} : { intent }),
+    });
     for (const observation of observations) {
       if (this.observations) {
         this.observations.push(observation);

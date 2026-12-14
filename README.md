@@ -55,6 +55,12 @@ Open a Markdown note in Editing view. With **Check Writing Automatically**
 enabled (the default in Refine), the active note is checked after you pause
 typing briefly.
 
+With editor focus support in Refine, checking pauses when you leave the note
+for search, another input, or another app. Return to the note to resume.
+Run an interrupted manual check again if you still want it. Older versions of
+Refine can keep checking in the background. Update both the app and plugin to
+limit checks to the focused editor.
+
 1. Hover over highlighted text to open its suggestion card.
 2. Review the change and inspect the language and model used for the check. If
    the action is available, choose **Explain** for more context.

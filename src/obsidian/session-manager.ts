@@ -35,6 +35,7 @@ export type ObsidianSessionState =
     };
 
 export interface ObsidianSessionManagerOptions {
+  readonly isActiveEditor?: (view: EditorView, documentIdentity: object) => boolean;
   readonly integration: RefineIntegration;
   readonly onError?: (error: unknown) => void;
   readonly onStateChange?: (state: ObsidianSessionState) => void;
@@ -60,9 +61,11 @@ export class ObsidianSessionManager {
     | undefined;
   private active: ActiveSession | undefined;
   private disposed = false;
+  private readonly isActiveEditor: ObsidianSessionManagerOptions["isActiveEditor"];
 
   constructor(options: ObsidianSessionManagerOptions) {
     this.integration = options.integration;
+    this.isActiveEditor = options.isActiveEditor;
     this.onError = options.onError ?? (() => undefined);
     this.onStateChange = options.onStateChange ?? (() => undefined);
     this.renderExplanation = options.renderExplanation;
@@ -86,6 +89,7 @@ export class ObsidianSessionManager {
     const controller = new AbortController();
     let session: ActiveSession | undefined;
     const host = new ObsidianWritingHost(view, {
+      isActiveEditor: () => this.active === session && (this.isActiveEditor?.(view, documentIdentity) ?? true),
       ...(this.renderExplanation === undefined
         ? {}
         : { renderExplanation: this.renderExplanation }),

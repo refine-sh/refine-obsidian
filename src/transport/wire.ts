@@ -272,7 +272,22 @@ export type HandshakeRejectedFrame =
       };
     };
 
+export type EditorFocus = { readonly type: "editorFocus"; readonly visitId: string } & (
+  | { readonly phase: "claim"; readonly revision: string }
+  | { readonly phase: "confirm"; readonly revision: string; readonly challengeId: string; readonly reservedCommandId?: string }
+  | { readonly phase: "withdraw"; readonly reservedCommandId: string }
+  | { readonly phase: "release" }
+);
+
+export type CheckFocus = { readonly type: "checkFocus"; readonly visitId: string } & (
+  | { readonly phase: "challenge"; readonly revision: string; readonly challengeId: string }
+  | { readonly phase: "granted"; readonly revision: string; readonly grantId: string }
+  | { readonly phase: "revoked"; readonly grantId?: string }
+  | { readonly phase: "interrupted"; readonly grantId?: string; readonly requestId?: string; readonly checkId?: string }
+);
+
 export type ClientCommand =
+  | EditorFocus
   | { readonly type: "openDocument"; readonly snapshot: DocumentSnapshot }
   | { readonly type: "replaceDocument"; readonly snapshot: DocumentSnapshot }
   | {
@@ -282,11 +297,13 @@ export type ClientCommand =
     }
   | {
       readonly type: "requestCheck";
+      readonly grantId?: string;
       readonly revision: DocumentRevision;
       readonly intent?: CheckIntent;
     }
   | {
       readonly type: "performAction";
+      readonly grantId?: string;
       readonly actionId: string;
       readonly kind: "apply" | "dismiss" | "explain" | "report";
       readonly suggestion: {
@@ -393,10 +410,12 @@ export function isActionRejectionReason(value: unknown): value is ActionRejectio
 }
 
 export type ServerEvent =
+  | CheckFocus
   | { readonly type: "documentAccepted"; readonly revision: DocumentRevision }
   | { readonly type: "resyncRequired"; readonly reason: ResyncReason }
   | {
       readonly type: "presentationContentReplaced";
+      readonly grantId?: string;
       readonly checkId: string;
       readonly content: PresentationContent;
     }

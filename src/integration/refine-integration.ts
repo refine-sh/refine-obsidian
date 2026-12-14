@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { EDITOR_FOCUS_CAPABILITY } from "./offered-capabilities";
 import { CHECK_DIAGNOSTICS_CAPABILITY, checkDiagnosticsMatchSnapshot } from "./check-diagnostics";
 import { CheckDiagnosticRevisionHistory } from "./check-diagnostic-revision-history";
 
@@ -19,6 +20,7 @@ import {
 } from "../transport/refine-transport";
 import type {
   ActionRejectionReason,
+  CheckFocus,
   ClientCommand,
   FaultCode,
   PresentationContent,
@@ -105,6 +107,12 @@ export function createRefineIntegration(options: RefineIntegrationOptions): Refi
     },
   };
 }
+
+type EditorVisit = { readonly visitId: string; readonly editorVisit: string } & (
+  | { readonly phase: "claimed" }
+  | { readonly phase: "confirmed"; readonly revision: string; readonly challengeId: string }
+  | { readonly phase: "granted"; readonly grantId: string }
+);
 
 interface PendingAction {
   readonly id: string;
@@ -214,10 +222,19 @@ class IntegrationRun {
     | {
         revision: string;
         intent?: CheckIntent;
+        editorVisit?: string;
+        reservedCommandId?: string;
         commandId?: string;
         checkId?: string;
       }
     | undefined;
+  private requiresFocus = false;
+  private visit: EditorVisit | undefined;
+  private acceptedRevision: string | undefined;
+  private focusWake: Deferred<void> | undefined;
+  private readonly interruptedChecks = new Set<string>();
+  private readonly interruptedRequests = new Set<string>();
+  private reconnectDelay = 0;
   private currentPresentation: PresentationSnapshot | undefined;
   private appearance = DEFAULT_PRESENTATION_APPEARANCE;
   private interaction = DEFAULT_PRESENTATION_INTERACTION;
@@ -261,6 +278,17 @@ class IntegrationRun {
   }
 
   async start(): Promise<void> {
+    this.host.observeFocus?.(focused => {
+      if (focused) this.focusWake?.resolve(undefined);
+      else if (this.requiresFocus) void this.releaseFocus().catch(error => this.lifecycle.abort(error));
+    }, this.lifecycle.signal);
+    this.lifecycle.signal.addEventListener("abort", () => {
+      if (this.visit) {
+        const { visitId } = this.visit;
+        this.visit = undefined;
+        void this.session?.send({ type: "editorFocus", phase: "release", visitId }).catch(() => undefined);
+      }
+    }, { once: true });
     const observations = this.openHostObservation();
     this.observationCycle = observations;
     let failure: Error | undefined;
@@ -287,6 +315,15 @@ class IntegrationRun {
       );
 
       while (!this.lifecycle.signal.aborted) {
+        if (this.requiresFocus && !this.host.editorVisit?.() && !this.transactionReceipts.size) {
+          this.focusWake = new Deferred<void>();
+          const wake = (): void => this.focusWake?.resolve(undefined);
+          this.lifecycle.signal.addEventListener("abort", wake, { once: true });
+          await this.focusWake.promise;
+          this.lifecycle.signal.removeEventListener("abort", wake);
+          this.focusWake = undefined;
+          continue;
+        }
         let connected: RefineTransportSession | undefined;
         try {
           connected = await this.enginePort.connect(this.lifecycle.signal, {
@@ -300,8 +337,13 @@ class IntegrationRun {
           }
           this.serverEpoch = connected.serverEpoch;
           this.session = connected;
+          this.requiresFocus = connected.activatedCapabilities.includes(EDITOR_FOCUS_CAPABILITY);
           this.closeDocumentSent = false;
           this.opened = false;
+          if (this.requiresFocus && !this.host.editorVisit?.() && !this.transactionReceipts.size) {
+            await this.releaseFocus();
+            continue;
+          }
           await this.publishPending();
           await this.openLatestSnapshot();
           await this.pumpEvents(connected);
@@ -320,6 +362,13 @@ class IntegrationRun {
           }
         } finally {
           this.cancelDocumentAcknowledgmentForSession(connected);
+          if (this.requiresFocus) {
+            this.acceptedRevision = undefined;
+            this.visit = undefined;
+            if (this.pendingCheck?.commandId || !this.host.editorVisit?.()) this.pendingCheck = undefined;
+            else if (this.pendingCheck) delete this.pendingCheck.reservedCommandId;
+            this.resetCheckHistory();
+          }
           if (this.session === connected) {
             if (this.lifecycle.signal.aborted) {
               await this.closeCurrentDocument();
@@ -335,8 +384,14 @@ class IntegrationRun {
         }
 
         if (!this.lifecycle.signal.aborted) {
-          await this.publishUnavailable("disconnected");
-          await abortableDelay(this.reconnectDelayMs, this.lifecycle.signal);
+          if (this.requiresFocus && !this.host.editorVisit?.()) {
+            await this.publishPaused();
+            if (!this.transactionReceipts.size) continue;
+          } else await this.publishUnavailable("disconnected");
+          await abortableDelay(this.reconnectDelay || this.reconnectDelayMs, this.lifecycle.signal);
+          if (this.requiresFocus || !connected) {
+            this.reconnectDelay = Math.min(30_000, (this.reconnectDelay || this.reconnectDelayMs) * 2);
+          } else this.reconnectDelay = 0;
         }
       }
       await observationTask.catch((error: unknown) => {
@@ -384,7 +439,7 @@ class IntegrationRun {
             await this.acceptAttention(next.value.revision, next.value.attention);
             break;
           case "checkRequested":
-            await this.acceptCheckRequest(next.value.revision, next.value.intent);
+            await this.acceptCheckRequest(next.value.revision, next.value.intent, next.value.editorVisit);
             break;
         }
       }
@@ -524,6 +579,10 @@ class IntegrationRun {
         const next = await iterator.next();
         if (next.done) {
           return;
+        }
+        if (this.requiresFocus) {
+          bufferedEvents.push(next.value);
+          continue;
         }
         const envelope = this.canonicalizePresentationCheckIdentity(
           next.value,
@@ -960,6 +1019,7 @@ class IntegrationRun {
     }
 
     this.advanceAuthoritativeSnapshot(snapshot);
+    this.withdrawReservation();
     this.pendingCheck = undefined;
     this.currentCheckId = undefined;
     this.currentCheckLineageId = undefined;
@@ -967,6 +1027,10 @@ class IntegrationRun {
       { status: "stale" },
       (pending) => pending.id === this.applyLeaseActionId,
     );
+    if (this.requiresFocus && !this.host.editorVisit?.() && !this.applyLeaseActionId) {
+      await this.publishPaused();
+      return;
+    }
     await this.publish({
       documentRevision: snapshot.revision,
       presentationRevision: this.nextPresentationRevision(),
@@ -981,7 +1045,8 @@ class IntegrationRun {
       this.queuedSnapshotDuringApply = snapshot;
       return;
     }
-    if (this.session && this.opened) {
+    if (this.session && this.opened && (!this.requiresFocus ||
+        (this.host.editorVisit?.() && !this.pendingDocumentAcknowledgment))) {
       const commandId = randomUUID();
       await this.sendDocumentCommand(
         { type: "replaceDocument", snapshot },
@@ -993,11 +1058,14 @@ class IntegrationRun {
   private async acceptCheckRequest(
     revision: string,
     intent: CheckIntent | undefined,
+    editorVisit?: string,
   ): Promise<void> {
-    if (revision !== this.latestSnapshot?.revision) {
+    if (revision !== this.latestSnapshot?.revision ||
+        (this.requiresFocus && (!editorVisit || editorVisit !== this.host.editorVisit?.()))) {
       return;
     }
-    this.pendingCheck = intent === undefined ? { revision } : { revision, intent };
+    this.withdrawReservation();
+    this.pendingCheck = { revision, ...(intent ? { intent } : {}), ...(editorVisit ? { editorVisit } : {}) };
     if (this.session && this.opened && !this.applyLeaseActionId) {
       await this.sendPendingCheck();
     }
@@ -1011,12 +1079,13 @@ class IntegrationRun {
       return;
     }
     this.latestAttention = { revision, attention };
-    if (this.session && this.opened && !this.applyLeaseActionId) {
+    if (this.session && this.opened && !this.applyLeaseActionId &&
+        (!this.requiresFocus || (this.acceptedRevision === revision && this.host.editorVisit?.()))) {
       await this.send({ type: "updateAttention", revision, attention });
     }
   }
 
-  private async openLatestSnapshot(): Promise<void> {
+  private async openLatestSnapshot(fallback = false): Promise<void> {
     if (!this.session || !this.latestSnapshot) {
       return;
     }
@@ -1024,11 +1093,17 @@ class IntegrationRun {
     // A proven host mutation advances latestSnapshot before its receipt is
     // acknowledged. On a same-epoch reconnect, restore that receipt first so
     // Refine advances the retained run before seeing the newer snapshot.
-    for (const [transactionId, outcome] of this.transactionReceipts) {
-      const receipt = await this.send({ type: "completeApply", transactionId, outcome });
-      if (!receipt) {
-        throw new Error("Unable to restore pending Apply receipt");
+    if (!fallback) {
+      for (const [transactionId, outcome] of this.transactionReceipts) {
+        const receipt = await this.send({ type: "completeApply", transactionId, outcome });
+        if (!receipt) throw new Error("Unable to restore pending Apply receipt");
       }
+    }
+    if (this.requiresFocus) {
+      const before = this.latestSnapshot;
+      const validation = await this.host.validateRevision(before.revision);
+      if (validation.status === "stale" && this.latestSnapshot === before) await this.acceptSnapshot(validation.snapshot);
+      if (validation.status === "unavailable") throw new Error("Document unavailable");
     }
 
     const openCommandId = randomUUID();
@@ -1054,7 +1129,8 @@ class IntegrationRun {
           }
         : undefined;
     const opened = await this.sendDocumentCommand(
-      { type: "openDocument", snapshot: this.latestSnapshot },
+      { type: this.requiresFocus && this.session.runResumed && !fallback ? "replaceDocument" : "openDocument",
+        snapshot: this.latestSnapshot },
       openCommandId,
     );
     if (!opened) {
@@ -1062,6 +1138,7 @@ class IntegrationRun {
       throw new Error("Unable to open document on Refine engine connection");
     }
     this.opened = true;
+    if (this.requiresFocus) return;
     await this.sendLatestAttention();
     await this.sendPendingCheck();
   }
@@ -1070,6 +1147,7 @@ class IntegrationRun {
     const current = this.latestAttention;
     if (
       !current ||
+      (this.requiresFocus && (this.acceptedRevision !== current.revision || !this.host.editorVisit?.())) ||
       !this.session ||
       !this.opened ||
       (!allowDuringApply && this.applyLeaseActionId !== undefined) ||
@@ -1081,6 +1159,133 @@ class IntegrationRun {
       type: "updateAttention",
       revision: current.revision,
       attention: current.attention,
+    });
+  }
+
+  private validIntent(): boolean {
+    const pending = this.pendingCheck;
+    return !!pending?.editorVisit && this.host.editorVisit?.() === pending.editorVisit &&
+      pending.revision === this.latestSnapshot?.revision &&
+      (!pending.intent?.selection || this.host.matchesSelection?.(pending.intent.selection) === true);
+  }
+
+  private currentGrant(): string | undefined {
+    const visit = this.visit;
+    return visit?.phase === "granted" && this.host.editorVisit?.() === visit.editorVisit
+      ? visit.grantId : undefined;
+  }
+
+  private withdrawReservation(): void {
+    const reservedCommandId = this.pendingCheck?.reservedCommandId;
+    if (!reservedCommandId || !this.visit) return;
+    void this.send({ type: "editorFocus", phase: "withdraw", visitId: this.visit.visitId, reservedCommandId })
+      .catch(error => this.lifecycle.abort(error));
+  }
+
+  private async documentReady(revision: string): Promise<void> {
+    const latest = this.latestSnapshot;
+    if (!latest || !this.host.editorVisit?.()) return;
+    if (latest.revision !== revision) {
+      await this.sendDocumentCommand({ type: "replaceDocument", snapshot: latest }, randomUUID());
+      return;
+    }
+    this.acceptedRevision = revision;
+    await this.sendLatestAttention();
+    const editorVisit = this.host.editorVisit?.();
+    if (!editorVisit || this.latestSnapshot !== latest || !this.session) return;
+    if (this.currentGrant()) {
+      await this.sendPendingCheck();
+      return;
+    }
+    const visitId = this.visit?.editorVisit === editorVisit ? this.visit.visitId : randomUUID();
+    this.visit = { phase: "claimed", visitId, editorVisit };
+    await this.send({ type: "editorFocus", phase: "claim", visitId, revision });
+  }
+
+  private async acceptFocus(event: CheckFocus): Promise<void> {
+    const visit = this.visit;
+    if (!visit || visit.visitId !== event.visitId) return;
+    const { editorVisit, visitId } = visit;
+    if (event.phase === "revoked" || event.phase === "interrupted") {
+      if (event.grantId && visit.phase === "granted" && event.grantId !== visit.grantId) return;
+      const pending = this.pendingCheck;
+      if (event.phase === "interrupted") {
+        if (event.requestId) this.interruptedRequests.add(event.requestId);
+        if (event.checkId) this.interruptedChecks.add(event.checkId);
+        if (pending && ((event.requestId && (pending.commandId === event.requestId ||
+            pending.reservedCommandId === event.requestId)) || (event.checkId && pending.checkId === event.checkId))) {
+          this.pendingCheck = undefined;
+        }
+        if (!event.checkId || event.checkId !== this.currentCheckId) return;
+        this.currentCheckId = undefined;
+      } else {
+        this.visit = { phase: "claimed", editorVisit, visitId };
+        if (pending?.commandId || pending?.reservedCommandId) this.pendingCheck = undefined;
+        this.resetCheckHistory();
+      }
+      await this.publishPaused();
+      return;
+    }
+    const { revision } = event;
+    if (this.acceptedRevision !== revision || this.latestSnapshot?.revision !== revision) return;
+    const validation = await this.host.validateRevision(revision);
+    if (this.visit !== visit || this.latestSnapshot?.revision !== revision) return;
+    if (this.host.editorVisit?.() !== editorVisit || validation.status === "unavailable") {
+      await this.releaseFocus();
+      return;
+    }
+    if (validation.status === "stale") {
+      await this.acceptSnapshot(validation.snapshot);
+      return;
+    }
+    if (event.phase === "challenge") {
+      const { challengeId } = event;
+      if (visit.phase === "confirmed" && visit.challengeId === challengeId) return;
+      let reservedCommandId: string | undefined;
+      if (visit.phase !== "granted") {
+        this.visit = { phase: "confirmed", visitId, editorVisit, revision, challengeId };
+        if (this.pendingCheck && this.validIntent()) {
+          reservedCommandId = randomUUID();
+          this.pendingCheck.reservedCommandId = reservedCommandId;
+        }
+      }
+      await this.send({ type: "editorFocus", phase: "confirm", visitId, revision, challengeId,
+        ...(reservedCommandId ? { reservedCommandId } : {}) });
+      return;
+    }
+    if (visit.phase !== "confirmed" || visit.revision !== revision) return;
+    this.visit = { phase: "granted", visitId, editorVisit, grantId: event.grantId };
+    this.reconnectDelay = 0;
+    await this.sendPendingCheck();
+  }
+
+  private async releaseFocus(): Promise<void> {
+    const visit = this.visit;
+    this.visit = undefined;
+    this.pendingCheck = undefined;
+    this.acceptedRevision = undefined;
+    this.resetCheckHistory();
+    const session = this.session;
+    const paused = this.publishPaused();
+    if (visit) await this.send({ type: "editorFocus", phase: "release", visitId: visit.visitId });
+    if (this.session === session) this.closeIdleConnection();
+    await paused;
+  }
+
+  private closeIdleConnection(): void {
+    if (!this.applyLeaseActionId && !this.transactionReceipts.size) {
+      void this.session?.close().catch(() => undefined);
+    }
+  }
+
+  private async publishPaused(): Promise<void> {
+    this.invalidateActions({ status: "stale" }, action => action.transactionId !== undefined);
+    const revision = this.latestSnapshot?.revision;
+    if (!revision) return;
+    await this.publish({
+      documentRevision: revision, presentationRevision: this.nextPresentationRevision(),
+      checkGeneration: this.checkGeneration, appearance: this.appearance, interaction: this.interaction,
+      state: { type: "paused" }, suggestions: [],
     });
   }
 
@@ -1096,8 +1301,17 @@ class IntegrationRun {
       return;
     }
     const previousCheckId = pending.checkId;
+    if (this.requiresFocus) {
+      if (this.visit?.phase !== "granted" || this.acceptedRevision !== pending.revision) return;
+      if (!this.validIntent()) {
+        this.withdrawReservation();
+        this.pendingCheck = undefined;
+        return;
+      }
+    }
     delete pending.checkId;
-    const commandId = randomUUID();
+    const commandId = pending.reservedCommandId ?? randomUUID();
+    delete pending.reservedCommandId;
     pending.commandId = commandId;
     const sent = await this.send(
       pending.intent === undefined
@@ -1106,6 +1320,10 @@ class IntegrationRun {
       commandId,
     );
     if (!sent && this.pendingCheck === pending) {
+      if (this.requiresFocus) {
+        this.pendingCheck = undefined;
+        return;
+      }
       delete pending.commandId;
       if (previousCheckId !== undefined) {
         pending.checkId = previousCheckId;
@@ -1114,9 +1332,29 @@ class IntegrationRun {
   }
 
   private async acceptEngineEvent(envelope: ServerEventEnvelope): Promise<void> {
+    if (this.requiresFocus && envelope.event.type === "presentationContentReplaced") {
+      const { grantId, checkId, content } = envelope.event;
+      this.appearance = content.appearance;
+      this.interaction = content.interaction;
+      if (!grantId || grantId !== this.currentGrant() || this.interruptedChecks.has(checkId) ||
+          (envelope.causeCommandId && this.interruptedRequests.has(envelope.causeCommandId))) return;
+      envelope = this.canonicalizePresentationCheckIdentity(envelope);
+      if (!this.validatePresentationLifecycle(envelope)) return;
+    }
     const event = envelope.event;
     switch (event.type) {
+      case "checkFocus":
+        await this.acceptFocus(event);
+        return;
       case "documentAccepted":
+        if (this.requiresFocus) {
+          const pending = this.pendingDocumentAcknowledgment;
+          if (!pending || pending.commandId !== envelope.causeCommandId || pending.documentRevision !== event.revision) return;
+          this.cancelDocumentAcknowledgment();
+          this.diagnoseDocumentAcknowledgment("accepted", pending.command);
+          await this.documentReady(event.revision);
+          return;
+        }
         this.acceptDocumentAcknowledgment(
           envelope.causeCommandId,
           event.revision,
@@ -1124,8 +1362,14 @@ class IntegrationRun {
         return;
       case "resyncRequired":
         if (event.reason === "documentNotOpen") {
+          if (this.requiresFocus) {
+            if (this.pendingDocumentAcknowledgment?.commandId !== envelope.causeCommandId) return;
+            if (this.pendingDocumentAcknowledgment?.command !== "replaceDocument") {
+              throw new Error("Document not open after restoration");
+            }
+          }
           this.opened = false;
-          await this.openLatestSnapshot();
+          await this.openLatestSnapshot(this.requiresFocus);
           return;
         }
         throw new FatalEngineError(
@@ -1517,7 +1761,7 @@ class IntegrationRun {
     }
 
     const pending = this.pendingActions.get(actionId);
-    if (!pending || pending.kind !== "apply") {
+    if (!pending || pending.kind !== "apply" || (this.requiresFocus && !this.currentGrant())) {
       const snapshot = this.latestSnapshot;
       if (!snapshot) {
         throw new FatalEngineError("Engine requested Apply before a document was opened");
@@ -1599,6 +1843,7 @@ class IntegrationRun {
       if (!receipt) {
         throw new Error("Unable to send Apply receipt");
       }
+      if (this.visit && outcomeSnapshot) this.acceptedRevision = outcomeSnapshot.revision;
       if (outcome.status === "indeterminate" && outcome.snapshot === undefined) {
         await this.restartHostObservation();
       }
@@ -1657,6 +1902,8 @@ class IntegrationRun {
     if (associatedTransaction) {
       this.transactionByAction.delete(actionId);
       this.transactionReceipts.delete(associatedTransaction);
+      if (this.requiresFocus && !this.visit &&
+          (!this.host.editorVisit?.() || !this.pendingDocumentAcknowledgment)) this.closeIdleConnection();
     }
     const pending = this.pendingActions.get(actionId);
     if (!pending) {
@@ -1737,6 +1984,12 @@ class IntegrationRun {
   private async abandonLostCoordinatorState(): Promise<void> {
     await this.abandonUnacknowledgedReceipts();
     this.diagnosticRevisions.clear();
+    this.resetCheckHistory();
+  }
+
+  private resetCheckHistory(): void {
+    this.interruptedChecks.clear();
+    this.interruptedRequests.clear();
     this.checkPresentationLifecycles.clear();
     this.currentCheckIdByRevision.clear();
     this.activeCheckingCheckIdByRevision.clear();
@@ -1966,6 +2219,11 @@ class IntegrationRun {
       return undefined;
     }
     try {
+      if (this.requiresFocus && (command.type === "requestCheck" || command.type === "performAction")) {
+        const grantId = this.currentGrant();
+        if (!grantId || (command.type === "performAction" && !this.pendingActions.has(command.actionId))) return undefined;
+        command = { ...command, grantId };
+      }
       if (session.activatedCapabilities.includes(CHECK_DIAGNOSTICS_CAPABILITY)) {
         const snapshot = command.type === "openDocument" || command.type === "replaceDocument"
           ? command.snapshot
@@ -2358,6 +2616,7 @@ function coalesceQueuedPresentation(
     previousEvent.type !== "presentationContentReplaced" ||
     nextEvent.type !== "presentationContentReplaced" ||
     previous.epoch !== next.epoch ||
+    previousEvent.grantId !== nextEvent.grantId ||
     previous.causeCommandId !== next.causeCommandId ||
     previousEvent.checkId !== nextEvent.checkId ||
     previousEvent.content.documentRevision !==

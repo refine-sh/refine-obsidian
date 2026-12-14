@@ -29,6 +29,37 @@ import {
 const VALID_LAUNCH_TOKEN = "A".repeat(64);
 
 describe("Refine transport handshake", () => {
+  it.each([true, false])("gates editor visits and grants on negotiation (%s)", async enabled => {
+    const capability = "com.runjuu.refine.editor-focus.v1";
+    const frames = new AsyncQueue<unknown>();
+    const sent: unknown[] = [];
+    const connector = connectionConnector(frames, sent, () => frames.push({
+      type: "welcome", protocol: { major: 1, minor: 0 }, serverEpoch: "epoch-1", runResumed: false,
+      limits: { maxFrameBytes: 8_388_608, maxSources: 2, maxSourceBytes: 1_048_576 },
+      capabilities: enabled ? [capability] : [],
+    }));
+    const transport = new RefineTransport({
+      client: { id: "test", version: "1", host: "test" }, capabilities: OFFERED_CAPABILITIES,
+      connector, endpointLocator: endpointLocator(),
+    });
+    const signal = new AbortController().signal;
+    const session = await transport.connect(signal, { runId: "run-focus" });
+    const claim = session.send({ type: "editorFocus", phase: "claim", visitId: "visit", revision: "doc:0" });
+    const challenge = { type: "checkFocus", phase: "challenge", visitId: "visit", revision: "doc:0", challengeId: "id" };
+    frames.push({ type: "event", sequence: 1, epoch: "epoch-1", event: challenge });
+    const events = session.events(signal)[Symbol.asyncIterator]();
+    if (enabled) {
+      await expect(claim).resolves.toMatchObject({ sequence: 1 });
+      await expect(events.next()).resolves.toMatchObject({ value: { event: challenge } });
+      await expect(session.send({ type: "requestCheck", revision: "doc:0" })).rejects.toThrow();
+      await expect(session.send({ type: "requestCheck", revision: "doc:0", grantId: "grant" })).resolves.toMatchObject({ sequence: 2 });
+    } else {
+      await expect(claim).rejects.toThrow();
+      await expect(events.next()).rejects.toThrow();
+    }
+    await session.close();
+  });
+
   it.each([true, false])("decodes custom bindings only after negotiation (%s)", async (enabled) => {
     const capability = "com.runjuu.refine.suggestion-shortcuts.v1";
     const frames = new AsyncQueue<unknown>();
