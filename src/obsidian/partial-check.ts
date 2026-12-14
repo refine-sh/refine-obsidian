@@ -17,7 +17,8 @@ export interface PartialCheckPassage {
 }
 
 export function partialCheckPassages(snapshot: PresentationSnapshot, document: Text): PartialCheckPassage[] {
-  if (snapshot.state.type !== "complete" || snapshot.state.coverage !== "partial") return [];
+  if (snapshot.state.type !== "paused" &&
+      (snapshot.state.type !== "complete" || snapshot.state.coverage !== "partial")) return [];
   return (snapshot.checkDiagnostics?.issues ?? []).flatMap((issue) => {
     const end = issue.range.location + issue.range.length;
     if (issue.sourceId !== "document" || issue.range.location < 0 || issue.range.length <= 0 || end > document.length) return [];
@@ -34,7 +35,9 @@ export function partialCheckReport(snapshot: PresentationSnapshot, document: Tex
   return JSON.stringify({
     schema: 1,
     status: "partial",
-    suggestionCount: snapshot.suggestions.length,
+    suggestionCount: snapshot.state.type === "paused"
+      ? snapshot.state.partialSuggestionCount ?? 0
+      : snapshot.suggestions.length,
     omittedIssueCount: snapshot.checkDiagnostics?.omittedIssueCount ?? 0,
     issues: partialCheckPassages(snapshot, document).map(({ issue, firstLine, lastLine }) => ({
       firstLine, lastLine, kind: issue.kind, reason: issue.reason,

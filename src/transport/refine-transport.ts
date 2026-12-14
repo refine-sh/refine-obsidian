@@ -984,7 +984,7 @@ function decodeServerEvent(value: unknown, shortcutsEnabled: boolean | number = 
     case "presentationContentReplaced":
       requireProtocolIdentifier(event.checkId, "presentationContentReplaced.checkId");
       if (!focus && event.grantId !== undefined) throw new TransportProtocolError("Editor focus not activated");
-      if (focus && event.grantId !== undefined) requireProtocolIdentifier(event.grantId, "presentationContentReplaced.grantId");
+      if (focus) requireProtocolIdentifier(event.grantId, "presentationContentReplaced.grantId");
       return {
         type: "presentationContentReplaced",
         ...(focus && typeof event.grantId === "string" ? { grantId: event.grantId } : {}),

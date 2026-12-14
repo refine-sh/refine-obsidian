@@ -15,6 +15,7 @@ import { clearTimer, setTimer, type TimerHandle } from "../shared/timers";
 import { unicodeScalarBoundaries } from "../shared/unicode-scalar-boundaries";
 import {
   HandshakeRejectedError,
+  TransportProtocolError,
   type CommandReceipt,
   type RefineTransportSession,
 } from "../transport/refine-transport";
@@ -329,6 +330,10 @@ class IntegrationRun {
           connected = await this.enginePort.connect(this.lifecycle.signal, {
             runId: this.runId,
           });
+          const activatesFocus = connected.activatedCapabilities.includes(EDITOR_FOCUS_CAPABILITY);
+          if (this.requiresFocus && !activatesFocus) {
+            throw new TransportProtocolError("Refine dropped editor focus on reconnect", "recoverable");
+          }
           if (
             this.serverEpoch !== undefined &&
             (this.serverEpoch !== connected.serverEpoch || !connected.runResumed)
@@ -337,7 +342,7 @@ class IntegrationRun {
           }
           this.serverEpoch = connected.serverEpoch;
           this.session = connected;
-          this.requiresFocus = connected.activatedCapabilities.includes(EDITOR_FOCUS_CAPABILITY);
+          this.requiresFocus = activatesFocus;
           this.closeDocumentSent = false;
           this.opened = false;
           if (this.requiresFocus && !this.host.editorVisit?.() && !this.transactionReceipts.size) {
@@ -1210,13 +1215,16 @@ class IntegrationRun {
       if (event.grantId && visit.phase === "granted" && event.grantId !== visit.grantId) return;
       const pending = this.pendingCheck;
       if (event.phase === "interrupted") {
+        let checkId = event.checkId;
         if (event.requestId) this.interruptedRequests.add(event.requestId);
-        if (event.checkId) this.interruptedChecks.add(event.checkId);
         if (pending && ((event.requestId && (pending.commandId === event.requestId ||
-            pending.reservedCommandId === event.requestId)) || (event.checkId && pending.checkId === event.checkId))) {
+            pending.reservedCommandId === event.requestId)) || (checkId && pending.checkId === checkId))) {
+          checkId ??= pending.checkId;
           this.pendingCheck = undefined;
         }
-        if (!event.checkId || event.checkId !== this.currentCheckId) return;
+        if (!checkId) return;
+        this.interruptedChecks.add(checkId);
+        if (checkId !== this.currentCheckId) return;
         this.currentCheckId = undefined;
       } else {
         this.visit = { phase: "claimed", editorVisit, visitId };
@@ -1282,10 +1290,16 @@ class IntegrationRun {
     this.invalidateActions({ status: "stale" }, action => action.transactionId !== undefined);
     const revision = this.latestSnapshot?.revision;
     if (!revision) return;
+    const current = this.currentPresentation?.documentRevision === revision ? this.currentPresentation : undefined;
+    if (current?.state.type === "paused") return this.presentationTail;
+    const partial = current?.state.type === "complete" && current.state.coverage === "partial"
+      ? current : undefined;
     await this.publish({
       documentRevision: revision, presentationRevision: this.nextPresentationRevision(),
       checkGeneration: this.checkGeneration, appearance: this.appearance, interaction: this.interaction,
-      state: { type: "paused" }, suggestions: [],
+      state: { type: "paused", ...(partial && { partialSuggestionCount: partial.suggestions.length }) },
+      suggestions: [],
+      ...(partial?.checkDiagnostics && { checkDiagnostics: partial.checkDiagnostics }),
     });
   }
 
@@ -1349,7 +1363,8 @@ class IntegrationRun {
       case "documentAccepted":
         if (this.requiresFocus) {
           const pending = this.pendingDocumentAcknowledgment;
-          if (!pending || pending.commandId !== envelope.causeCommandId || pending.documentRevision !== event.revision) return;
+          if (!pending || pending.documentRevision !== event.revision ||
+              (envelope.causeCommandId !== undefined && pending.commandId !== envelope.causeCommandId)) return;
           this.cancelDocumentAcknowledgment();
           this.diagnoseDocumentAcknowledgment("accepted", pending.command);
           await this.documentReady(event.revision);
@@ -1363,8 +1378,9 @@ class IntegrationRun {
       case "resyncRequired":
         if (event.reason === "documentNotOpen") {
           if (this.requiresFocus) {
-            if (this.pendingDocumentAcknowledgment?.commandId !== envelope.causeCommandId) return;
-            if (this.pendingDocumentAcknowledgment?.command !== "replaceDocument") {
+            const pending = this.pendingDocumentAcknowledgment;
+            if (!pending || (envelope.causeCommandId !== undefined && pending.commandId !== envelope.causeCommandId)) return;
+            if (pending.command !== "replaceDocument") {
               throw new Error("Document not open after restoration");
             }
           }

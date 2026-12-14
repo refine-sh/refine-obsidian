@@ -171,7 +171,7 @@ export interface PresentationSnapshot {
   readonly appearance: PresentationAppearance;
   readonly interaction: PresentationInteraction;
   readonly state:
-    | { readonly type: "paused" }
+    | { readonly type: "paused"; readonly partialSuggestionCount?: number }
     | { readonly type: "pending" }
     | { readonly type: "checking"; readonly progress?: CheckingProgress }
     | { readonly type: "complete"; readonly coverage: "full" | "partial" }

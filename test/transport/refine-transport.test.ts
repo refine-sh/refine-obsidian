@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { OFFERED_CAPABILITIES } from "../../src/integration/offered-capabilities";
+import { EDITOR_FOCUS_CAPABILITY, OFFERED_CAPABILITIES } from "../../src/integration/offered-capabilities";
 import { DEFAULT_PRESENTATION_INTERACTION } from "../../src/integration/types";
 import { WAVY_UNDERLINE_HIGHLIGHT_CAPABILITY } from "../../src/integration/wavy-underline-highlight";
 import { EngineConnectionError } from "../../src/transport/engine-connection-error";
@@ -29,6 +29,18 @@ import {
 const VALID_LAUNCH_TOKEN = "A".repeat(64);
 
 describe("Refine transport handshake", () => {
+  it.each([true, false])("requires a presentation grant exactly when editor focus is active (%s)", async enabled => {
+    const { frames, events, session } = await connectedEventFixture(enabled ? [EDITOR_FOCUS_CAPABILITY] : []);
+    const presentation = checkingProgressEvent();
+    const tagged = { ...presentation.event, grantId: "grant" };
+    const valid = enabled ? tagged : presentation.event;
+    frames.push({ ...presentation, event: valid });
+    await expect(events.next()).resolves.toEqual({ done: false, value: { ...presentation, event: valid } });
+    frames.push({ ...presentation, sequence: 2, event: enabled ? presentation.event : tagged });
+    await expect(events.next()).rejects.toThrow(TransportProtocolError);
+    await session.close();
+  });
+
   it.each([true, false])("gates editor visits and grants on negotiation (%s)", async enabled => {
     const capability = "com.runjuu.refine.editor-focus.v1";
     const frames = new AsyncQueue<unknown>();
@@ -2620,7 +2632,7 @@ function decodeRawFrame(json: string): unknown {
   return new FrameDecoder().push(frame)[0];
 }
 
-async function connectedEventFixture() {
+async function connectedEventFixture(capabilities: readonly string[] = []) {
   const frames = new AsyncQueue<unknown>();
   const connector = connectionConnector(frames, [], () => {
     frames.push({
@@ -2629,11 +2641,12 @@ async function connectedEventFixture() {
       serverEpoch: "epoch-1",
       runResumed: false,
       limits: { maxFrameBytes: 8_388_608, maxSources: 2, maxSourceBytes: 1_048_576 },
-      capabilities: [],
+      capabilities,
     });
   });
   const session = await new RefineTransport({
     client: { id: "test-client", version: "0.1.0", host: "test-host" },
+    capabilities,
     connector,
     endpointLocator: endpointLocator(),
   }).connect(new AbortController().signal);
@@ -2648,7 +2661,7 @@ function checkingProgressEvent(
   progress: unknown = undefined,
   status: "pending" | "checking" | "complete" | "unavailable" | "closed" = "checking",
   sequence = 1,
-): unknown {
+) {
   return {
     type: "event",
     sequence,

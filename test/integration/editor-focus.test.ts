@@ -43,7 +43,7 @@ async function editor(firstReconnect?: Pick<RefineTransportSession, "activatedCa
   return { view, host, engine, accept, challenge, grant, presentations };
 }
 
-it("reserves the exact selection before granting, renews without replay and interrupts once", async () => {
+it.each([true, false])("reserves the exact selection, renews without replay and interrupts once (checkId=%s)", async withCheckId => {
   const { host, engine, accept, challenge, grant, presentations } = await editor();
   host.requestCheck(intent);
   accept();
@@ -67,12 +67,55 @@ it("reserves the exact selection before granting, renews without replay and inte
   const result = suggestionPresentation("check", "old");
   engine.emit({ ...result, grantId: "grant", content: { ...result.content, status: "checking" } }, manual.id);
   await vi.waitFor(() => expect(presentations.at(-1)?.state.type).toBe("checking"));
-  engine.emit({ type: "checkFocus", phase: "interrupted", visitId: claim.visitId, grantId: "grant", requestId: manual.id, checkId: "check" });
-  engine.emit({ ...result, grantId: "grant" });
+  engine.emit({ type: "checkFocus", phase: "interrupted", visitId: claim.visitId, grantId: "grant", requestId: manual.id,
+    ...(withCheckId ? { checkId: "check" } : {}) });
   await vi.waitFor(() => expect(presentations.at(-1)?.state.type).toBe("paused"));
+  engine.emit({ ...result, grantId: "grant" });
+  challenge(claim.visitId, "after-interruption");
+  await engine.waitForCommand("editorFocus", 4);
+  expect(presentations.at(-1)?.state.type).toBe("paused");
   expect(engine.commandsOfType("requestCheck")).toHaveLength(1);
   host.requestCheck(intent);
   expect((await engine.waitForCommand("requestCheck", 2)).id).not.toBe(manual.id);
+});
+
+it("accepts document acknowledgments without a cause and ignores mismatched IDs or revisions", async () => {
+  const { engine, accept } = await editor();
+  accept("wrong-command");
+  engine.emit({ type: "documentAccepted", revision: "wrong-revision" });
+  await vi.waitFor(() => expect(engine.eventsRead).toBe(2));
+  expect(engine.commandsOfType("editorFocus")).toHaveLength(0);
+  engine.emit({ type: "documentAccepted", revision: "doc:0" });
+  expect((await engine.waitForCommand("editorFocus")).command.phase).toBe("claim");
+});
+
+it("reopens a missing document once without a cause and ignores a mismatched cause", async () => {
+  const { engine } = await editor();
+  engine.eventQueue.close();
+  await engine.waitForCommand("replaceDocument");
+  engine.emit({ type: "resyncRequired", reason: "documentNotOpen" }, "wrong-command");
+  await vi.waitFor(() => expect(engine.eventsRead).toBe(1));
+  expect(engine.commandsOfType("openDocument")).toHaveLength(1);
+  engine.emit({ type: "resyncRequired", reason: "documentNotOpen" });
+  await engine.waitForCommand("openDocument", 2);
+  engine.emit({ type: "documentAccepted", revision: "doc:0" });
+  expect((await engine.waitForCommand("editorFocus")).command.phase).toBe("claim");
+});
+
+it("keeps edits local if focus leaves while waiting for document acceptance", async () => {
+  const { view, engine, accept, presentations } = await editor();
+  document.body.appendChild(document.createElement("input")).focus();
+  view.dispatch({ changes: { from: 0, insert: "Hidden " } });
+  accept();
+  await vi.waitFor(() => expect(presentations.at(-1)).toMatchObject({
+    documentRevision: "doc:1", state: { type: "paused" },
+  }));
+  expect(engine.commands.map(c => c.command.type)).toEqual(["openDocument"]);
+  view.focus();
+  const latest = await engine.waitForCommand("replaceDocument");
+  expect(latest.command.snapshot.sources[0]?.text).toBe("Hidden She go to school.");
+  accept(latest.id, "doc:1");
+  expect((await engine.waitForCommand("editorFocus")).command).toMatchObject({ phase: "claim", revision: "doc:1" });
 });
 
 it("restores an unsent intent with a new reservation and never replays a submitted check", async () => {
