@@ -5,12 +5,13 @@ import { onTestFinished, expect, it, vi } from "vitest";
 import { createRefineIntegration } from "../../src/integration/refine-integration";
 import type { PresentationSnapshot } from "../../src/integration/types";
 import { ObsidianWritingHost } from "../../src/obsidian/host";
+import type { RefineTransportSession } from "../../src/transport/refine-transport";
 import { FakeEngine, suggestionPresentation } from "../helpers/fake-engine";
 
 const capability = "com.runjuu.refine.editor-focus.v1";
 const intent = { selection: { sourceId: "document", range: { location: 1, length: 3 } }, forcedLanguageTag: "en" };
 
-async function editor() {
+async function editor(firstReconnect?: Pick<RefineTransportSession, "activatedCapabilities" | "runResumed">) {
   const view = new EditorView({ parent: document.body, doc: "She go to school." });
   view.focus();
   view.dispatch({ selection: { anchor: 1, head: 4 } });
@@ -21,7 +22,8 @@ async function editor() {
   let connects = 0;
   const run = createRefineIntegration({
     enginePort: { connect: async () => ({
-      ...await engine.connect(), activatedCapabilities: [capability], runResumed: connects++ > 0,
+      ...await engine.connect(), activatedCapabilities: [capability], runResumed: connects > 0,
+      ...(connects++ === 1 ? firstReconnect : undefined),
     }) },
     reconnectDelayMs: 5,
   }).run({ host, signal: controller.signal });
@@ -102,6 +104,16 @@ it("restores an unsent intent with a new reservation and never replays a submitt
   challenge(last.visitId, "renew");
   await engine.waitForCommand("editorFocus", 7);
   expect(engine.commandsOfType("requestCheck")).toHaveLength(1);
+});
+
+it.each([true, false])("rejects a focus downgrade before sending text and recovers (runResumed=%s)", async runResumed => {
+  const { engine, accept } = await editor({ activatedCapabilities: [], runResumed });
+  engine.eventQueue.close();
+  await vi.waitFor(() => expect(engine.commands.length).toBeGreaterThan(1));
+  expect(engine.commands.map(c => c.command.type)).toEqual(["openDocument", "replaceDocument"]);
+  expect(engine.closes).toBe(2);
+  accept((await engine.waitForCommand("replaceDocument")).id);
+  expect((await engine.waitForCommand("editorFocus")).command.phase).toBe("claim");
 });
 
 it("withdraws a changed selection instead of turning it into a document check", async () => {
